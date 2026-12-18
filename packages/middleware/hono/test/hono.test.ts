@@ -219,4 +219,46 @@ describe('@modelcontextprotocol/hono', () => {
 
         expect(() => createMcpHonoApp({ maxRequestBodySize: 0 })).toThrow(RangeError);
     });
+
+    test('createMcpHonoApp bodyTimeoutMs answers 408 for a JSON body that stalls', async () => {
+        const app = createMcpHonoApp({ bodyTimeoutMs: 50 });
+        const handler = vi.fn((c: Context) => c.text('ok'));
+        app.post('/echo', handler);
+
+        // Sends the first byte of a JSON body, then nothing more.
+        const stalled = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(new TextEncoder().encode('{'));
+            }
+        });
+        const res = await app.request('http://localhost/echo', {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: stalled,
+            duplex: 'half'
+        } as RequestInit);
+        expect(res.status).toBe(408);
+        expect(res.headers.get('connection')).toBe('close');
+        expect(await res.json()).toEqual({
+            jsonrpc: '2.0',
+            error: { code: -32_000, message: expect.stringMatching(/^Request Timeout/) },
+            id: null
+        });
+        expect(handler).not.toHaveBeenCalled();
+    });
+
+    test('createMcpHonoApp bodyTimeoutMs still parses a body that arrives in time and is validated', async () => {
+        const app = createMcpHonoApp({ bodyTimeoutMs: 1000 });
+        app.post('/echo', (c: Context) => c.json(c.get('parsedBody')));
+        const res = await app.request('http://localhost/echo', {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify({ a: 1 })
+        });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ a: 1 });
+
+        expect(() => createMcpHonoApp({ bodyTimeoutMs: 0 })).toThrow(RangeError);
+        expect(() => createMcpHonoApp({ bodyTimeoutMs: Number.NaN })).toThrow(RangeError);
+    });
 });

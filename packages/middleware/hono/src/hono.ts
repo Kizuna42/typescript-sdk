@@ -50,6 +50,14 @@ export interface CreateMcpHonoAppOptions {
      * @default 4194304 (4 MiB)
      */
     maxRequestBodySize?: number;
+
+    /**
+     * Upper bound, in milliseconds, on how long the app's body-parsing middleware
+     * waits for a JSON request body to arrive. A body still incomplete when it
+     * expires is answered `408` and the connection is closed. Must be a positive
+     * number. When unset, the wait is bounded only by the HTTP server's own timeout.
+     */
+    bodyTimeoutMs?: number;
 }
 
 /**
@@ -57,8 +65,12 @@ export interface CreateMcpHonoAppOptions {
  * clone of the request, so the original stream stays readable. Returning only the
  * parsed value keeps the decoded text from outliving the parse.
  */
-async function parseJsonBody(request: Request, maxBytes: number): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
-    const body = await readRequestBody(request, maxBytes);
+async function parseJsonBody(
+    request: Request,
+    maxBytes: number,
+    signal: AbortSignal | undefined
+): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
+    const body = await readRequestBody(request, maxBytes, signal);
     if (body.tooLarge) {
         return { tooLarge: true };
     }
@@ -85,6 +97,10 @@ export function createMcpHonoApp(options: CreateMcpHonoAppOptions = {}): Hono {
     const maxRequestBodySize = options.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
     if (typeof maxRequestBodySize !== 'number' || !Number.isFinite(maxRequestBodySize) || maxRequestBodySize <= 0) {
         throw new RangeError(`maxRequestBodySize must be a positive number of bytes, got ${String(maxRequestBodySize)}`);
+    }
+    const { bodyTimeoutMs } = options;
+    if (bodyTimeoutMs !== undefined && (typeof bodyTimeoutMs !== 'number' || !Number.isFinite(bodyTimeoutMs) || bodyTimeoutMs <= 0)) {
+        throw new RangeError(`bodyTimeoutMs must be a positive number of milliseconds, got ${String(bodyTimeoutMs)}`);
     }
 
     const app = new Hono();
@@ -132,9 +148,11 @@ export function createMcpHonoApp(options: CreateMcpHonoAppOptions = {}): Hono {
             return await next();
         }
 
+        const deadline = bodyTimeoutMs === undefined ? undefined : new AbortController();
+        const timer = deadline && setTimeout(() => deadline.abort(new Error('Request body timed out')), bodyTimeoutMs);
         try {
             // Parse from a clone so we don't consume the original request stream.
-            const parsed = await parseJsonBody(c.req.raw.clone(), maxRequestBodySize);
+            const parsed = await parseJsonBody(c.req.raw.clone(), maxRequestBodySize, deadline?.signal);
             if (parsed.tooLarge) {
                 return c.json(
                     {
@@ -146,9 +164,22 @@ export function createMcpHonoApp(options: CreateMcpHonoAppOptions = {}): Hono {
                 );
             }
             c.set('parsedBody', parsed.value);
-        } catch {
+        } catch (error) {
+            if (deadline?.signal.aborted && error === deadline.signal.reason) {
+                return c.json(
+                    {
+                        jsonrpc: '2.0',
+                        error: { code: -32_000, message: `Request Timeout: Request body did not arrive within ${bodyTimeoutMs} ms` },
+                        id: null
+                    },
+                    408,
+                    { Connection: 'close' }
+                );
+            }
             // Mirror express.json() behavior loosely: reject invalid JSON.
             return c.text('Invalid JSON', 400);
+        } finally {
+            clearTimeout(timer);
         }
 
         return await next();
